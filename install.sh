@@ -123,9 +123,257 @@ skip_or_fail() {
   if [ "$1" = 1 ]; then echo failed; else echo skipped; fi
 }
 
+fetch() {
+  curl -fsSL --connect-timeout 15 --max-time 300 -o "$2" "$1"
+}
+
+# reads the tag from the releases/latest redirect, which doesn't count against
+# the GitHub API's 60 requests an hour
+latest_tag() {
+  local repo=$1 headers location
+  if ! headers=$(curl -sSI --connect-timeout 15 --max-time 60 "https://github.com/$repo/releases/latest"); then
+    return 1
+  fi
+  location=$(printf '%s\n' "$headers" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p' | tail -n 1)
+  case "$location" in
+    */releases/tag/*) echo "${location##*/}" ;;
+    *)
+      echo "$repo has no published release" >&2
+      return 1
+      ;;
+  esac
+}
+
+have_pipx() {
+  command -v pipx > /dev/null 2>&1
+}
+
+# ldconfig is in /sbin, which is not on every user's PATH
+have_portaudio() {
+  { ldconfig -p || /sbin/ldconfig -p; } 2> /dev/null | grep -q libportaudio
+}
+
+confirm() {
+  local tty=${HAM_RADIO_TOOLS_TTY:-/dev/tty} answer=""
+  if ! { : < "$tty"; } 2> /dev/null; then
+    echo "No terminal to ask on. Run again with --yes to install without asking."
+    return 1
+  fi
+  printf 'Install the tools listed above? [y/N] ' >&2
+  read -r answer < "$tty" || true
+  [[ "$answer" == [yY]* ]]
+}
+
+# copy then rename, so a tool that is running right now can still be replaced
+put_in_bin() {
+  local src=$1 target=$2 bin="$HOME/.local/bin"
+  mkdir -p "$bin" \
+    && cp "$src" "$bin/$target.new" \
+    && chmod 755 "$bin/$target.new" \
+    && mv -f "$bin/$target.new" "$bin/$target"
+}
+
+shadow_note() {
+  local command=$1 found
+  found=$(command -v "$command" 2> /dev/null || true)
+  if [ -n "$found" ] && [ "$found" != "$HOME/.local/bin/$command" ]; then
+    echo "another copy comes first on PATH: $found"
+  fi
+}
+
+# downloads, verifies and installs every file of one tool. Prints a note for
+# the summary (often empty); on failure prints the reason and returns 1.
+# Runs with errexit off (the caller tests its status), so each step that can
+# fail is checked here by hand.
+install_files() {
+  local name=$1 tag=$2 assets=$3 tmp=$4
+  local repo dir sums base line asset target file found spec note=""
+  repo=$(tool_repo "$name")
+  dir="$tmp/$name"
+  sums="$dir/SHA256SUMS.txt"
+  base="https://github.com/$repo/releases/download/$tag"
+  if ! mkdir -p "$dir"; then
+    echo "could not create $dir"
+    return 1
+  fi
+  if ! fetch "$base/SHA256SUMS.txt" "$sums"; then
+    echo "could not get SHA256SUMS.txt for $repo $tag, so nothing from it can be verified"
+    return 1
+  fi
+  while IFS= read -r line; do
+    asset=${line%%=*}
+    target=${line#*=}
+    file="$dir/$asset"
+    echo "Downloading $asset ..." >&2
+    if ! fetch "$base/$asset" "$file"; then
+      echo "could not download $asset"
+      return 1
+    fi
+    verify_file "$file" "$asset" "$sums" || return 1
+    case "$(tool_kind "$name")" in
+      binary)
+        if ! put_in_bin "$file" "$target"; then
+          echo "could not write $HOME/.local/bin/$target"
+          return 1
+        fi
+        ;;
+      targz)
+        if ! tar -xzf "$file" -C "$dir"; then
+          echo "could not unpack $asset"
+          return 1
+        fi
+        found=$(find "$dir" -type f -name "$target" | head -n 1)
+        if [ -z "$found" ]; then
+          echo "$asset has no $target in it"
+          return 1
+        fi
+        if ! put_in_bin "$found" "$target"; then
+          echo "could not write $HOME/.local/bin/$target"
+          return 1
+        fi
+        ;;
+      wheel)
+        spec=$file
+        if [ "$name" = undervoice ]; then spec="$file[live]"; fi
+        if ! pipx install --force "$spec" >&2; then
+          echo "pipx install failed for $name"
+          return 1
+        fi
+        ;;
+    esac
+  done <<< "$assets"
+  note=$(shadow_note "$name")
+  if [ "$name" = undervoice ] && ! have_portaudio; then
+    note="${note:+$note; }needs PortAudio: sudo apt install libportaudio2"
+  fi
+  echo "$note"
+}
+
+# prints name<TAB>state<TAB>version<TAB>note and always returns 0:
+# one tool failing must not stop the others
+install_tool() {
+  local name=$1 arch=$2 named=$3 tmp=$4 tag assets note
+  if ! tag=$(latest_tag "$(tool_repo "$name")" 2>&1); then
+    printf '%s\tfailed\t\tlatest release not found: %s\n' "$name" "${tag//$'\n'/ }"
+    return 0
+  fi
+  assets=$(tool_assets "$name" "$arch" "$tag")
+  if [ -z "$assets" ]; then
+    printf '%s\t%s\t%s\tno build for %s\n' "$name" "$(skip_or_fail "$named")" "$tag" "$arch"
+    return 0
+  fi
+  if [ "$(tool_kind "$name")" = wheel ] && ! have_pipx; then
+    printf '%s\t%s\t%s\tneeds pipx: sudo apt install pipx\n' "$name" "$(skip_or_fail "$named")" "$tag"
+    return 0
+  fi
+  if note=$(install_files "$name" "$tag" "$assets" "$tmp"); then
+    printf '%s\tinstalled\t%s\t%s\n' "$name" "$tag" "${note//$'\n'/ }"
+  else
+    printf '%s\tfailed\t%s\t%s\n' "$name" "$tag" "${note//$'\n'/ }"
+  fi
+}
+
+# one line of the "about to install" list
+plan_line() {
+  local name=$1 arch=$2 tag assets
+  if ! tag=$(latest_tag "$(tool_repo "$name")" 2>&1); then
+    echo "latest release not found: ${tag//$'\n'/ }"
+    return 0
+  fi
+  assets=$(tool_assets "$name" "$arch" "$tag" | cut -d= -f1 | tr '\n' ' ')
+  assets=${assets% }
+  echo "$tag  ${assets:-no build for $arch}"
+}
+
+print_summary() {
+  local results=$1
+  echo
+  printf '%-12s %-10s %-9s %s\n' Tool State Version Note
+  printf '%s' "$results" | awk -F'\t' '{ printf "%-12s %-10s %-9s %s\n", $1, $2, $3, $4 }'
+  case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *)
+      echo
+      echo "$HOME/.local/bin is not on your PATH. Add this line to ~/.profile:"
+      # shellcheck disable=SC2016  # the user's shell should expand these, not this one
+      echo '  export PATH="$HOME/.local/bin:$PATH"'
+      ;;
+  esac
+}
+
 main() {
-  echo "not implemented"
-  return 1
+  local only="" skip="" list=0 dry_run=0 yes=0 named=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --only | --skip)
+        if [ $# -lt 2 ]; then
+          echo "$1 needs a list of tools, for example $1 ofm,hamzip"
+          return 1
+        fi
+        if [ "$1" = --only ]; then only=$2; else skip=$2; fi
+        shift 2
+        ;;
+      --list) list=1; shift ;;
+      --dry-run) dry_run=1; shift ;;
+      --yes) yes=1; shift ;;
+      *)
+        echo "Unknown option '$1'. Options: --only a,b  --skip a,b  --list  --dry-run  --yes"
+        return 1
+        ;;
+    esac
+  done
+  if [ -n "$only" ]; then named=1; fi
+
+  local selected name
+  if ! selected=$(select_tools "$only" "$skip"); then
+    echo "$selected"
+    return 1
+  fi
+  if [ "$list" = 1 ]; then
+    while IFS= read -r name; do
+      printf '%-12s %-8s %s\n' "$name" "$(tool_kind "$name")" "$(tool_repo "$name")"
+    done <<< "$selected"
+    return 0
+  fi
+
+  local arch
+  arch=$(detect_arch)
+  echo "ham-radio-tools installer $VERSION ($arch)"
+  while IFS= read -r name; do
+    printf '  %-12s %s\n' "$name" "$(plan_line "$name" "$arch")"
+  done <<< "$selected"
+  if [ "$dry_run" = 1 ]; then return 0; fi
+
+  local reply
+  if [ "$yes" != 1 ] && ! reply=$(confirm); then
+    if [ -n "$reply" ]; then
+      echo "$reply"
+      return 1
+    fi
+    echo "Nothing was installed."
+    return 0
+  fi
+
+  TMP_DIR=$(mktemp -d)
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  local results="" line state total=0
+  local -a failed=()
+  while IFS= read -r name; do
+    line=$(install_tool "$name" "$arch" "$named" "$TMP_DIR" < /dev/null)
+    results+="$line"$'\n'
+    total=$((total + 1))
+    state=$(printf '%s' "$line" | cut -f2)
+    if [ "$state" = failed ]; then failed+=("$name"); fi
+  done <<< "$selected"
+  print_summary "$results"
+
+  if [ "${#failed[@]}" -gt 0 ]; then
+    local names
+    names=$(printf '%s, ' "${failed[@]}")
+    echo
+    echo "${#failed[@]} of $total tools failed: ${names%, }"
+    return 1
+  fi
 }
 
 [ -n "${HAM_RADIO_TOOLS_SOURCED:-}" ] || main "$@"
