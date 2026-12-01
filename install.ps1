@@ -32,7 +32,7 @@
     Don't ask before installing.
 #>
 # Write-Host is right for an interactive installer; the parameters are read
-# inside Install-HamRadioTools, which the analyzer can't see
+# inside Install-HamRadioToolset, which the analyzer can't see
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '')]
 param(
@@ -138,8 +138,237 @@ function Get-SkipOrFail {
     return 'skipped'
 }
 
-function Install-HamRadioTools {
-    throw 'not implemented'
+function Get-CommandPath {
+    param([string]$Name)
+    $cmd = Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Path }
+    return $null
 }
 
-if ($MyInvocation.InvocationName -ne '.') { Install-HamRadioTools }
+function Test-ScoopManaged {
+    param([string]$Command)
+    $path = Get-CommandPath -Name $Command
+    return [bool]($path -and $path -like '*\scoop\shims\*')
+}
+
+$TagCache = @{}
+
+# reads the tag from the releases/latest redirect, which doesn't count against
+# the GitHub API's 60 requests an hour
+function Get-LatestTag {
+    param([string]$Repo)
+    if ($TagCache.ContainsKey($Repo)) { return $TagCache[$Repo] }
+    $request = [System.Net.WebRequest]::Create("https://github.com/$Repo/releases/latest")
+    $request.Method = 'HEAD'
+    $request.AllowAutoRedirect = $false
+    $request.Timeout = 60000
+    $request.UserAgent = 'ham-radio-tools-installer'
+    $response = $request.GetResponse()
+    try { $location = $response.Headers['Location'] } finally { $response.Close() }
+    if ($location -notmatch '/releases/tag/([^/]+)$') { throw "$Repo has no published release." }
+    $TagCache[$Repo] = $Matches[1]
+    return $Matches[1]
+}
+
+function Get-ChecksumTable {
+    param([string]$Repo, [string]$Tag)
+    $url = "https://github.com/$Repo/releases/download/$Tag/SHA256SUMS.txt"
+    try {
+        $text = (Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 60).Content
+    } catch {
+        throw "Could not get SHA256SUMS.txt for $Repo $Tag, so nothing from it can be verified: $($_.Exception.Message)"
+    }
+    if ($text -is [byte[]]) { $text = [System.Text.Encoding]::UTF8.GetString($text) }
+    return ConvertFrom-ChecksumText -Text $text
+}
+
+function Save-Verified {
+    param([string]$Repo, [string]$Tag, [string]$Name, $Sums, [string]$Dir)
+    $path = Join-Path $Dir $Name
+    Write-Host "Downloading $Name ..."
+    Invoke-WebRequest -Uri "https://github.com/$Repo/releases/download/$Tag/$Name" -OutFile $path -UseBasicParsing -TimeoutSec 60
+    try {
+        Assert-Checksum -Path $path -Name $Name -Sums $Sums
+    } catch {
+        Remove-Item -Path $path -Force -ErrorAction SilentlyContinue
+        throw
+    }
+    return $path
+}
+
+function Add-UserPath {
+    param([string]$Folder)
+    $current = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $parts = @()
+    if ($current) { $parts = $current -split ';' | Where-Object { $_ } }
+    if ($parts -contains $Folder) { return }
+    [Environment]::SetEnvironmentVariable('Path', (($parts + $Folder) -join ';'), 'User')
+}
+
+function Invoke-Pipx {
+    param([string[]]$Arguments)
+    & pipx @Arguments | Out-Host
+    return $LASTEXITCODE
+}
+
+# '' when this copy is the one PATH finds (or PATH finds none yet)
+function Get-ShadowNote {
+    param([string]$Command, [string]$Installed)
+    $found = Get-CommandPath -Name $Command
+    if ($found -and $found -ne $Installed) { return "another copy comes first on PATH: $found" }
+    return ''
+}
+
+# the project's own script picks the download for this PC and verifies it.
+# -Version pins it to the release whose install.ps1 was just verified.
+function Install-ProjectScript {
+    param([string]$Path, [string]$Tag)
+    & ([scriptblock]::Create((Get-Content -Raw -Path $Path))) -Version $Tag.TrimStart('v') | Out-Null
+    return ''
+}
+
+function Install-Zip {
+    param($Tool, [string]$Path, [string]$Dir)
+    $unzipped = Join-Path $Dir 'unzipped'
+    Expand-Archive -Path $Path -DestinationPath $unzipped -Force
+    $exeName = "$($Tool.Command).exe"
+    $exe = Get-ChildItem -Path $unzipped -Recurse -Filter $exeName | Select-Object -First 1
+    if (-not $exe) { throw "$(Split-Path -Leaf $Path) has no $exeName in it." }
+    $target = Join-Path $env:LOCALAPPDATA "Programs\$($Tool.Name)"
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    $dest = Join-Path $target $exeName
+    Copy-Item -Path $exe.FullName -Destination $dest -Force
+    Add-UserPath -Folder $target
+    return Get-ShadowNote -Command $Tool.Command -Installed $dest
+}
+
+function Install-Wheel {
+    param($Tool, [string]$Path)
+    $code = Invoke-Pipx -Arguments @('install', '--force', $Path)
+    if ($code -ne 0) { throw "pipx install exited with code $code." }
+    if (-not (Get-CommandPath -Name $Tool.Command)) { return '' }
+    $binDir = & pipx environment --value PIPX_BIN_DIR | Select-Object -First 1
+    if (-not $binDir) { return '' }
+    return Get-ShadowNote -Command $Tool.Command -Installed (Join-Path $binDir "$($Tool.Command).exe")
+}
+
+# never throws: one tool failing must not stop the others
+function Install-Tool {
+    param($Tool, [string]$Arch, [bool]$Named, [string]$Dir)
+    $result = @{ Name = $Tool.Name; State = 'failed'; Version = ''; Note = '' }
+    try {
+        if (Test-ScoopManaged -Command $Tool.Command) {
+            $result.State = 'skipped'
+            $result.Note = "installed by Scoop, update it with scoop update $($Tool.Name)"
+            return $result
+        }
+        $tag = Get-LatestTag -Repo $Tool.Repo
+        $result.Version = $tag
+        $asset = 'install.ps1'
+        if ($Tool.Kind -ne 'project-script') {
+            $asset = Resolve-Asset -Tool $Tool -Arch $Arch -Tag $tag
+            if (-not $asset) {
+                $result.State = Get-SkipOrFail -Named $Named
+                $result.Note = "no build for $Arch"
+                return $result
+            }
+        }
+        if ($Tool.Kind -eq 'wheel' -and -not (Get-CommandPath -Name 'pipx')) {
+            $result.State = Get-SkipOrFail -Named $Named
+            $result.Note = 'needs pipx: python -m pip install --user pipx'
+            return $result
+        }
+        $toolDir = Join-Path $Dir $Tool.Name
+        New-Item -ItemType Directory -Force -Path $toolDir | Out-Null
+        $sums = Get-ChecksumTable -Repo $Tool.Repo -Tag $tag
+        $file = Save-Verified -Repo $Tool.Repo -Tag $tag -Name $asset -Sums $sums -Dir $toolDir
+        switch ($Tool.Kind) {
+            'project-script' { $result.Note = Install-ProjectScript -Path $file -Tag $tag }
+            'zip' { $result.Note = Install-Zip -Tool $Tool -Path $file -Dir $toolDir }
+            'wheel' { $result.Note = Install-Wheel -Tool $Tool -Path $file }
+        }
+        $result.State = 'installed'
+    } catch {
+        $result.State = 'failed'
+        $result.Note = $_.Exception.Message
+    }
+    return $result
+}
+
+# one line of the "about to install" list
+function Get-PlanLine {
+    param($Tool, [string]$Arch)
+    try { $tag = Get-LatestTag -Repo $Tool.Repo } catch { return "latest release not found: $($_.Exception.Message)" }
+    if ($Tool.Kind -eq 'project-script') { return "$tag  its own install.ps1" }
+    $asset = Resolve-Asset -Tool $Tool -Arch $Arch -Tag $tag
+    if (-not $asset) { return "$tag  no build for $Arch" }
+    return "$tag  $asset"
+}
+
+function Confirm-Install {
+    try {
+        $answer = Read-Host 'Install the tools listed above? [y/N]'
+    } catch {
+        throw 'No terminal to ask on. Run again with -Yes to install without asking.'
+    }
+    return $answer -match '^\s*y'
+}
+
+function Write-Summary {
+    param($Results)
+    Write-Host ''
+    Write-Host ('{0,-12} {1,-10} {2,-9} {3}' -f 'Tool', 'State', 'Version', 'Note')
+    foreach ($r in $Results) {
+        Write-Host ('{0,-12} {1,-10} {2,-9} {3}' -f $r.Name, $r.State, $r.Version, $r.Note)
+    }
+    $installed = @($Results | Where-Object { $_.State -eq 'installed' } | ForEach-Object { $_.Name })
+    if (-not $installed) { return }
+    Write-Host ''
+    if ($installed -contains 'undervoice') {
+        Write-Host 'undervoice is the window. For its command-line tools: pip install undervoice[live]'
+    }
+    Write-Host "These downloads are not code-signed, so Windows SmartScreen may warn on first run."
+    Write-Host "Each one was checked against its release's SHA256SUMS.txt before it ran."
+    Write-Host 'Open a new terminal to pick up PATH changes.'
+}
+
+function Install-HamRadioToolset {
+    $ErrorActionPreference = 'Stop'
+    # PowerShell 5.1 shows a very slow progress bar while downloading
+    $ProgressPreference = 'SilentlyContinue'
+    # PowerShell 5.1 on older .NET doesn't offer TLS 1.2 by default; GitHub needs it
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+    $selected = @(Select-Tool -Tools $Tools -Only $Only -Skip $Skip)
+    if ($List) {
+        foreach ($tool in $selected) { '{0,-12} {1,-15} {2}' -f $tool.Name, $tool.Kind, $tool.Repo }
+        return
+    }
+
+    $arch = Get-NativeArch
+    Write-Host "ham-radio-tools installer $ScriptVersion ($arch)"
+    foreach ($tool in $selected) {
+        Write-Host ('  {0,-12} {1}' -f $tool.Name, (Get-PlanLine -Tool $tool -Arch $arch))
+    }
+    if ($DryRun) { return }
+    if (-not $Yes -and -not (Confirm-Install)) {
+        Write-Host 'Nothing was installed.'
+        return
+    }
+
+    $dir = Join-Path ([System.IO.Path]::GetTempPath()) ('ham-radio-tools-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    try {
+        $results = @(foreach ($tool in $selected) {
+                Install-Tool -Tool $tool -Arch $arch -Named ([bool]$Only) -Dir $dir
+            })
+    } finally {
+        Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Write-Summary -Results $results
+
+    $failed = @($results | Where-Object { $_.State -eq 'failed' } | ForEach-Object { $_.Name })
+    if ($failed) { throw "$($failed.Count) of $($selected.Count) tools failed: $($failed -join ', ')" }
+}
+
+if ($MyInvocation.InvocationName -ne '.') { Install-HamRadioToolset }
