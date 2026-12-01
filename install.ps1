@@ -125,7 +125,7 @@ function Resolve-Asset {
 function Assert-Checksum {
     param([string]$Path, [string]$Name, $Sums)
     if (-not $Sums.ContainsKey($Name)) { throw "SHA256SUMS.txt has no entry for $Name; not installing it." }
-    $actual = (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $Sums[$Name]) {
         throw "SHA-256 mismatch for $Name (expected $($Sums[$Name]), got $actual). Nothing was installed."
     }
@@ -165,7 +165,7 @@ function Get-LatestTag {
     $request.UserAgent = 'ham-radio-tools-installer'
     $response = $request.GetResponse()
     try { $location = $response.Headers['Location'] } finally { $response.Close() }
-    if ($location -notmatch '/releases/tag/([^/]+)$') { throw "$Repo has no published release." }
+    if ($location -notmatch '/releases/tag/([A-Za-z0-9._-]+)$') { throw "$Repo has no published release." }
     $TagCache[$Repo] = $Matches[1]
     return $Matches[1]
 }
@@ -190,7 +190,7 @@ function Save-Verified {
     try {
         Assert-Checksum -Path $path -Name $Name -Sums $Sums
     } catch {
-        Remove-Item -Path $path -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
         throw
     }
     return $path
@@ -223,21 +223,21 @@ function Get-ShadowNote {
 # -Version pins it to the release whose install.ps1 was just verified.
 function Install-ProjectScript {
     param([string]$Path, [string]$Tag)
-    & ([scriptblock]::Create((Get-Content -Raw -Path $Path))) -Version $Tag.TrimStart('v') | Out-Null
+    & ([scriptblock]::Create((Get-Content -Raw -LiteralPath $Path))) -Version $Tag.TrimStart('v') | Out-Null
     return ''
 }
 
 function Install-Zip {
     param($Tool, [string]$Path, [string]$Dir)
     $unzipped = Join-Path $Dir 'unzipped'
-    Expand-Archive -Path $Path -DestinationPath $unzipped -Force
+    Expand-Archive -LiteralPath $Path -DestinationPath $unzipped -Force
     $exeName = "$($Tool.Command).exe"
-    $exe = Get-ChildItem -Path $unzipped -Recurse -Filter $exeName | Select-Object -First 1
+    $exe = Get-ChildItem -LiteralPath $unzipped -Recurse -Filter $exeName | Select-Object -First 1
     if (-not $exe) { throw "$(Split-Path -Leaf $Path) has no $exeName in it." }
     $target = Join-Path $env:LOCALAPPDATA "Programs\$($Tool.Name)"
     New-Item -ItemType Directory -Force -Path $target | Out-Null
     $dest = Join-Path $target $exeName
-    Copy-Item -Path $exe.FullName -Destination $dest -Force
+    Copy-Item -LiteralPath $exe.FullName -Destination $dest -Force
     Add-UserPath -Folder $target
     return Get-ShadowNote -Command $Tool.Command -Installed $dest
 }
@@ -275,7 +275,7 @@ function Install-Tool {
         }
         if ($Tool.Kind -eq 'wheel' -and -not (Get-CommandPath -Name 'pipx')) {
             $result.State = Get-SkipOrFail -Named $Named
-            $result.Note = 'needs pipx: python -m pip install --user pipx'
+            $result.Note = 'needs pipx: python -m pip install --user pipx, then python -m pipx ensurepath'
             return $result
         }
         $toolDir = Join-Path $Dir $Tool.Name
@@ -306,11 +306,13 @@ function Get-PlanLine {
 }
 
 function Confirm-Install {
+    $noTerminal = 'No terminal to ask on. Run again with -Yes to install without asking.'
     try {
         $answer = Read-Host 'Install the tools listed above? [y/N]'
     } catch {
-        throw 'No terminal to ask on. Run again with -Yes to install without asking.'
+        throw $noTerminal
     }
+    if ($null -eq $answer) { throw $noTerminal }
     return $answer -match '^\s*y'
 }
 
@@ -340,6 +342,7 @@ function Install-HamRadioToolset {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
     $selected = @(Select-Tool -Tools $Tools -Only $Only -Skip $Skip)
+    if (-not $selected) { throw 'No tools selected. Check -Only and -Skip.' }
     if ($List) {
         foreach ($tool in $selected) { '{0,-12} {1,-15} {2}' -f $tool.Name, $tool.Kind, $tool.Repo }
         return
@@ -363,7 +366,7 @@ function Install-HamRadioToolset {
                 Install-Tool -Tool $tool -Arch $arch -Named ([bool]$Only) -Dir $dir
             })
     } finally {
-        Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
     }
     Write-Summary -Results $results
 

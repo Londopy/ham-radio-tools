@@ -96,20 +96,25 @@ verify_file() {
   fi
 }
 
+is_tool() {
+  local t
+  for t in "${TOOLS[@]}"; do
+    if [ "$t" = "$1" ]; then return 0; fi
+  done
+  return 1
+}
+
 select_tools() {
   local only=$1 skip=$2 name valid
   local -a wanted unwanted
   IFS=, read -ra wanted <<< "$only"
   IFS=, read -ra unwanted <<< "$skip"
   for name in "${wanted[@]}" "${unwanted[@]}"; do
-    case " ${TOOLS[*]} " in
-      *" $name "*) ;;
-      *)
-        valid=$(printf '%s, ' "${TOOLS[@]}")
-        echo "Unknown tool '$name'. Valid names: ${valid%, }"
-        return 1
-        ;;
-    esac
+    if ! is_tool "$name"; then
+      valid=$(printf '%s, ' "${TOOLS[@]}")
+      echo "Unknown tool '$name'. Valid names: ${valid%, }"
+      return 1
+    fi
   done
   for name in "${TOOLS[@]}"; do
     if [ -n "$only" ] && [[ ",$only," != *",$name,"* ]]; then continue; fi
@@ -130,18 +135,18 @@ fetch() {
 # reads the tag from the releases/latest redirect, which doesn't count against
 # the GitHub API's 60 requests an hour
 latest_tag() {
-  local repo=$1 headers location
+  local repo=$1 headers location tag
   if ! headers=$(curl -sSI --connect-timeout 15 --max-time 60 "https://github.com/$repo/releases/latest"); then
     return 1
   fi
   location=$(printf '%s\n' "$headers" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p' | tail -n 1)
-  case "$location" in
-    */releases/tag/*) echo "${location##*/}" ;;
-    *)
-      echo "$repo has no published release" >&2
-      return 1
-      ;;
-  esac
+  tag=${location##*/}
+  if [[ "$location" == */releases/tag/* && "$tag" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "$tag"
+  else
+    echo "$repo has no published release" >&2
+    return 1
+  fi
 }
 
 have_pipx() {
@@ -150,7 +155,9 @@ have_pipx() {
 
 # ldconfig is in /sbin, which is not on every user's PATH
 have_portaudio() {
-  { ldconfig -p || /sbin/ldconfig -p; } 2> /dev/null | grep -q libportaudio
+  local libs
+  libs=$({ ldconfig -p || /sbin/ldconfig -p; } 2> /dev/null) || return 1
+  [[ $libs == *libportaudio* ]]
 }
 
 confirm() {
@@ -234,7 +241,7 @@ install_files() {
         ;;
       wheel)
         spec=$file
-        if [ "$name" = undervoice ]; then spec="$file[live]"; fi
+        if [ "$name" = undervoice ]; then spec="${file}[live]"; fi
         if ! pipx install --force "$spec" >&2; then
           echo "pipx install failed for $name"
           return 1
@@ -332,6 +339,10 @@ main() {
     echo "$selected"
     return 1
   fi
+  if [ -z "$selected" ]; then
+    echo "No tools selected. Check --only and --skip."
+    return 1
+  fi
   if [ "$list" = 1 ]; then
     while IFS= read -r name; do
       printf '%-12s %-8s %s\n' "$name" "$(tool_kind "$name")" "$(tool_repo "$name")"
@@ -379,4 +390,4 @@ main() {
   fi
 }
 
-[ -n "${HAM_RADIO_TOOLS_SOURCED:-}" ] || main "$@"
+{ [ -n "${HAM_RADIO_TOOLS_SOURCED:-}" ] || main "$@"; }

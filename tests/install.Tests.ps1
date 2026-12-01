@@ -8,8 +8,8 @@ Describe 'ConvertFrom-ChecksumText' {
     }
     It 'accepts CRLF, a star prefix and uppercase hex' {
         $s = ConvertFrom-ChecksumText -Text "ABC123 *a.zip`r`nDEF456  b.zip`r`n"
-        $s['a.zip'] | Should -Be 'abc123'
-        $s['b.zip'] | Should -Be 'def456'
+        $s['a.zip'] | Should -BeExactly 'abc123'
+        $s['b.zip'] | Should -BeExactly 'def456'
     }
 }
 
@@ -77,6 +77,16 @@ Describe 'truncated download' {
         $lines = Get-Content (Join-Path $PSScriptRoot '..\install.ps1')
         $cut = ($lines | Select-Object -SkipLast 1) -join "`n"
         { & ([scriptblock]::Create($cut)) } | Should -Not -Throw
+    }
+    It 'has one statement that starts the installer, and it is the last line' {
+        $path = Join-Path $PSScriptRoot '..\install.ps1'
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+        $running = @($ast.EndBlock.Statements | Where-Object {
+                $_ -isnot [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $_ -isnot [System.Management.Automation.Language.AssignmentStatementAst]
+            })
+        $running.Count | Should -Be 1
+        $running[0].Extent.Text | Should -Be $ast.EndBlock.Statements[-1].Extent.Text
     }
 }
 
@@ -238,5 +248,121 @@ Describe 'Install-HamRadioToolset' {
         $Only = 'b2trace'
         $DryRun = $true
         { Install-HamRadioToolset } | Should -Not -Throw
+    }
+}
+
+Describe 'Save-Verified (the real function, only the download is replaced)' {
+    BeforeAll {
+        $payload = [Text.Encoding]::ASCII.GetBytes('payload')
+        $good = (Get-FileHash -InputStream ([IO.MemoryStream]::new($payload)) -Algorithm SHA256).Hash.ToLowerInvariant()
+        $dir = Join-Path $TestDrive 'has space'
+        New-Item -ItemType Directory $dir | Out-Null
+    }
+    BeforeEach {
+        Mock Invoke-WebRequest { [IO.File]::WriteAllBytes($OutFile, $payload) }
+        Mock Write-Host { }
+    }
+    It 'returns the path of a file whose hash matches' {
+        $p = Save-Verified -Repo Londopy/x -Tag v1.0.0 -Name a.bin -Sums @{ 'a.bin' = $good } -Dir $dir
+        $p | Should -Exist
+        Remove-Item -LiteralPath $p
+    }
+    It 'throws and leaves no file when the hash differs' {
+        { Save-Verified -Repo Londopy/x -Tag v1.0.0 -Name a.bin -Sums @{ 'a.bin' = ('0' * 64) } -Dir $dir } | Should -Throw '*mismatch*'
+        Join-Path $dir 'a.bin' | Should -Not -Exist
+    }
+    It 'throws and leaves no file when the sums file has no entry' {
+        { Save-Verified -Repo Londopy/x -Tag v1.0.0 -Name a.bin -Sums @{ 'b.bin' = $good } -Dir $dir } | Should -Throw '*no entry*'
+        Join-Path $dir 'a.bin' | Should -Not -Exist
+    }
+    It 'downloads from the tag it was given' {
+        $p = Save-Verified -Repo Londopy/x -Tag v1.2.3 -Name a.bin -Sums @{ 'a.bin' = $good } -Dir $dir
+        $p | Should -Exist
+        Should -Invoke Invoke-WebRequest -Times 1 -ParameterFilter { $Uri -eq 'https://github.com/Londopy/x/releases/download/v1.2.3/a.bin' }
+        Remove-Item -LiteralPath $p
+    }
+}
+
+Describe 'Confirm-Install' {
+    It 'is yes only for an answer that starts with y' {
+        Mock Read-Host { 'Y' }
+        Confirm-Install | Should -BeTrue
+        Mock Read-Host { 'n' }
+        Confirm-Install | Should -BeFalse
+        Mock Read-Host { '' }
+        Confirm-Install | Should -BeFalse
+    }
+    It 'stops with the -Yes message when there is no input at all' {
+        Mock Read-Host { $null }
+        { Confirm-Install } | Should -Throw '*-Yes*'
+    }
+}
+
+Describe 'Install-HamRadioToolset, wiring the unit tests do not reach' {
+    BeforeEach {
+        Mock Test-ScoopManaged { $false }
+        Mock Get-CommandPath { $null }
+        Mock Write-Host { }
+        Mock Get-NativeArch { 'x86' }
+        Mock Get-LatestTag { 'v0.4.0' }
+    }
+    It 'fails a tool named with -Only that has no build for this CPU' {
+        $Only = 'b2trace'
+        $Yes = $true
+        { Install-HamRadioToolset } | Should -Throw '1 of 1 tools failed: b2trace'
+    }
+    It 'only skips the same tool when nobody named it' {
+        $Skip = 'ofm', 'netcast', 'hamzip', 'undervoice', 'gossipmesh', 'wsprpool', 'sitemon'
+        $Yes = $true
+        { Install-HamRadioToolset } | Should -Not -Throw
+    }
+    It 'stops on a typo in -Skip as well' {
+        $Skip = 'ofn'
+        { Install-HamRadioToolset } | Should -Throw '*ofn*ofm*'
+    }
+    It 'does not ask anything on a dry run' {
+        Mock Confirm-Install { $true }
+        Mock Install-Tool { }
+        $DryRun = $true
+        Install-HamRadioToolset
+        Should -Invoke Confirm-Install -Times 0
+        Should -Invoke Install-Tool -Times 0
+    }
+    It 'says so, and fails, when -Only and -Skip leave nothing to install' {
+        $Only = 'ofm'
+        $Skip = 'ofm'
+        $Yes = $true
+        { Install-HamRadioToolset } | Should -Throw '*No tools selected*'
+    }
+}
+
+Describe 'Install-Zip puts the folder on PATH' {
+    It 'calls Add-UserPath with the install folder' {
+        $b2 = $Tools | Where-Object { $_.Name -eq 'b2trace' }
+        $src = Join-Path $TestDrive 'zsrc'
+        New-Item -ItemType Directory $src | Out-Null
+        Set-Content -Path (Join-Path $src 'b2trace.exe') -Value 'x'
+        $zip = Join-Path $TestDrive 'b.zip'
+        Compress-Archive -Path (Join-Path $src '*') -DestinationPath $zip
+        $real = $env:LOCALAPPDATA
+        $env:LOCALAPPDATA = Join-Path $TestDrive 'lad'
+        try {
+            Mock Add-UserPath { }
+            Mock Get-CommandPath { $null }
+            Install-Zip -Tool $b2 -Path $zip -Dir (Join-Path $TestDrive 'work') | Out-Null
+            Join-Path $env:LOCALAPPDATA 'Programs\b2trace\b2trace.exe' | Should -Exist
+            Should -Invoke Add-UserPath -Times 1 -ParameterFilter { $Folder -eq (Join-Path $env:LOCALAPPDATA 'Programs\b2trace') }
+        } finally { $env:LOCALAPPDATA = $real }
+    }
+}
+
+Describe 'a temp folder with [ ] in its name' {
+    It 'still verifies a file' {
+        $dir = Join-Path $TestDrive 'tmp[1]'
+        New-Item -ItemType Directory $dir | Out-Null
+        $f = Join-Path $dir 'a.txt'
+        [IO.File]::WriteAllText($f, 'hello')
+        $good = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
+        { Assert-Checksum -Path $f -Name a.txt -Sums @{ 'a.txt' = $good } } | Should -Not -Throw
     }
 }

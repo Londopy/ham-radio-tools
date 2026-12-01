@@ -378,3 +378,116 @@ fake_binary() {
   [[ "$output" == *"--yes"* ]]
   [ ! -e "$HOME/.local/bin/netcast" ]
 }
+
+@test "main: --only marks the tools as named, so a tool with no build is failed" {
+  use_temp_home
+  detect_arch() { echo aarch64; }
+  latest_tag() { echo v0.2.0; }
+  run main --only ofm --yes
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"1 of 1 tools failed: ofm"* ]]
+}
+
+@test "main: the same tool is only skipped when nobody named it" {
+  use_temp_home
+  detect_arch() { echo aarch64; }
+  latest_tag() { echo v0.2.0; }
+  run main --skip netcast,hamzip,undervoice,b2trace,gossipmesh,wsprpool,sitemon --yes
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ofm"*skipped*"no build for aarch64"* ]]
+}
+
+@test "select_tools: a typo in --skip stops too" {
+  run select_tools "" "ofn"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *ofn* ]]
+}
+
+@test "select_tools: a quoted, space separated list is refused, not silently empty" {
+  run select_tools "ofm netcast" ""
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"ofm netcast"* ]]
+}
+
+@test "select_tools: a comma list with one space-joined pair is refused" {
+  run select_tools "ofm,netcast hamzip" ""
+  [ "$status" -eq 1 ]
+}
+
+@test "main: nothing selected is an error, not a nameless tool" {
+  latest_tag() { echo v1.0.0; }
+  run main --only ofm --skip ofm --dry-run
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"No tools selected"* ]]
+  [[ "$output" != *"Londopy/"* ]]
+}
+
+@test "install_tool: a tar.gz that will not unpack is failed and installs nothing" {
+  use_temp_home
+  serve_fake_release v0.4.0
+  printf 'this is not a gzip file' > "$FAKE_RELEASE/b2trace-v0.4.0-linux-armv7.tar.gz"
+  run --separate-stderr install_tool b2trace armv7 0 "$BATS_TEST_TMPDIR"
+  [[ "$output" == b2trace$'\t'failed*"could not unpack"* ]]
+  [ ! -e "$HOME/.local/bin/b2trace" ]
+}
+
+@test "install_tool: a tar.gz with a path-traversal member installs nothing outside the temp folder" {
+  use_temp_home
+  serve_fake_release v0.4.0
+  mkdir -p "$BATS_TEST_TMPDIR/pack"
+  printf 'x' > "$BATS_TEST_TMPDIR/pack/evil"
+  # GNU tar: -P keeps the ../ in the member name when writing
+  tar -czPf "$FAKE_RELEASE/b2trace-v0.4.0-linux-armv7.tar.gz" --transform='s#^.*evil$#../escaped.txt#' -C "$BATS_TEST_TMPDIR/pack" evil
+  run --separate-stderr install_tool b2trace armv7 0 "$BATS_TEST_TMPDIR"
+  [[ "$output" == b2trace$'\t'failed*"could not unpack"* ]]
+  [ ! -e "$BATS_TEST_TMPDIR/escaped.txt" ]
+  [ ! -e "$HOME/.local/bin/b2trace" ]
+}
+
+@test "fetch: every request carries a connect timeout and a total timeout" {
+  curl() { echo "$*" > "$BATS_TEST_TMPDIR/curl.args"; }
+  fetch https://example.invalid/a "$BATS_TEST_TMPDIR/a"
+  [[ "$(cat "$BATS_TEST_TMPDIR/curl.args")" == *"--connect-timeout"*"--max-time"* ]]
+}
+
+@test "latest_tag: reads the tag from a lower-case, CRLF Location header" {
+  curl() { printf 'HTTP/2 302 \r\nlocation: https://github.com/Londopy/ofm/releases/tag/v1.2.3\r\n\r\n'; }
+  run latest_tag Londopy/ofm
+  [ "$status" -eq 0 ]
+  [ "$output" = v1.2.3 ]
+}
+
+@test "latest_tag: a repo with no release is an error" {
+  curl() { printf 'HTTP/2 302 \r\nlocation: https://github.com/Londopy/ofm/releases\r\n\r\n'; }
+  run latest_tag Londopy/ofm
+  [ "$status" -eq 1 ]
+}
+
+@test "have_portaudio: finds the library in a long listing, with pipefail on as in the script" {
+  set -o pipefail
+  ldconfig() {
+    echo "	libportaudio.so.2 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libportaudio.so.2"
+    local i
+    for i in $(seq 1 4000); do echo "	libfiller$i.so.1 (libc6,x86-64) => /usr/lib/libfiller$i.so.1"; done
+  }
+  have_portaudio
+}
+
+@test "have_portaudio: says no when the library is not listed" {
+  set -o pipefail
+  ldconfig() { echo "	libother.so.1 (libc6,x86-64) => /usr/lib/libother.so.1"; }
+  run have_portaudio
+  [ "$status" -ne 0 ]
+}
+
+@test "the last line of the script starts main only when the whole line arrived" {
+  # cut the file inside the last line, after "main": nothing may start
+  local last cut
+  last=$(tail -n 1 "$BATS_TEST_DIRNAME/../install.sh")
+  [[ "$last" == *'main "$@"'* ]]
+  head -c -6 "$BATS_TEST_DIRNAME/../install.sh" > "$BATS_TEST_TMPDIR/cut.sh"
+  sed -i -e 's/^main() {/main_real() {/' -e '/^set -euo pipefail$/a main() { echo MAIN-CALLED; }' "$BATS_TEST_TMPDIR/cut.sh"
+  unset HAM_RADIO_TOOLS_SOURCED
+  run bash "$BATS_TEST_TMPDIR/cut.sh"
+  [[ "$output" != *MAIN-CALLED* ]]
+}
