@@ -16,4 +16,3 @@ what appears on its GitHub release page. Validated in CI by
 - Options to install only some tools, skip some, list them, or do a dry run.
 
 [Unreleased]: https://github.com/Londopy/ham-radio-tools/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/Londopy/ham-radio-tools/releases/tag/v0.1.0

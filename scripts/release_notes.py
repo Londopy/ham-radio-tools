@@ -59,7 +59,7 @@ def changelog_section(text, version):
         body = re.sub(r"\n-{3,}\s*$", "", body.rstrip()).strip("\n")
         # optional release name on the first line: *Name* or *Name* - why
         name = why = ""
-        nm = re.match(r"\s*\*([^*\n]+)\*(?:\s+[—-]+\s+(.*))?\s*(?:\n|$)", body)
+        nm = re.match(r"\s*\*([^*\n]+)\*(?:\s+[\u2014-]+\s+(.*))?\s*(?:\n|$)", body)
         if nm:
             name, why = nm.group(1).strip(), (nm.group(2) or "").strip()
             body = body[nm.end():].strip("\n")

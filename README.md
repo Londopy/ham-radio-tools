@@ -16,8 +16,9 @@ mesh projects are a family of their own, listed in
 ## Install
 
 One command installs every tool here that has a build for your machine. It takes the latest
-release of each, checks every download against that release's `SHA256SUMS.txt` before
-anything runs, and installs for your user only: no admin prompt and no `sudo`.
+release of each, checks every file it downloads from that release against the release's
+`SHA256SUMS.txt` before using it, and installs for your user only: no admin prompt and no
+`sudo`.
 
 Windows, in PowerShell 5.1 or 7:
 
@@ -73,8 +74,12 @@ What each machine gets:
 - **What it leaves alone.** It does not install Pat, Direwolf, VARA or rigctld, and it
   does not set up sound cards, PTT or sitemon's services. A tool that Scoop already
   manages is left for `scoop update`.
+- **What is checked.** Every file the script takes from a tool's release has to match that
+  release's `SHA256SUMS.txt`, or the tool is not installed. On Windows, ofm, netcast,
+  hamzip and undervoice are then installed by their own verified `install.ps1`, which
+  checks the installer it downloads the same way. The Python tools' dependencies come from
+  PyPI through pipx and are not covered by those checksums.
 - **The Windows downloads are not code-signed**, so SmartScreen may warn on first run.
-  Nothing is installed unless its SHA-256 matches the release's `SHA256SUMS.txt`.
 - **Where it is tested.** CI runs the real install on Windows x64, Linux x64 and Linux
   ARM64 on every change and once a week. armv7 and Windows on ARM are supported but not
   run there.

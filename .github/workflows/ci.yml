@@ -127,7 +127,10 @@ jobs:
               }
               Write-Host "$tool is installed"
           }
-          foreach ($tool in 'b2trace', 'gossipmesh', 'wsprpool', 'sitemon') {
+          # the installers decide whether their exe goes on PATH; where one
+          # does, it has to run
+          $onPath = 'ofm', 'netcast', 'hamzip' | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue }
+          foreach ($tool in @($onPath) + 'b2trace', 'gossipmesh', 'wsprpool', 'sitemon') {
               & $tool --help | Out-Null
               if ($LASTEXITCODE -ne 0) { throw "$tool --help exited with code $LASTEXITCODE." }
               Write-Host "$tool answers"
