@@ -1,5 +1,6 @@
 # ham-radio-tools
 
+[![CI](https://github.com/Londopy/ham-radio-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/Londopy/ham-radio-tools/actions/workflows/ci.yml)
 [![changelog](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Londopy/ham-radio-tools/gh-pages/changelog-badge.json)](CHANGELOG.md)
 
 **[Londopy](https://github.com/Londopy)'s amateur radio projects in one place: modems, Winlink tools, packet experiments and site monitoring.**

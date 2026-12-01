@@ -174,9 +174,9 @@ put_in_bin() {
 }
 
 shadow_note() {
-  local command=$1 found
+  local command=$1 bin=$2 found
   found=$(command -v "$command" 2> /dev/null || true)
-  if [ -n "$found" ] && [ "$found" != "$HOME/.local/bin/$command" ]; then
+  if [ -n "$found" ] && [ "$found" != "$bin/$command" ]; then
     echo "another copy comes first on PATH: $found"
   fi
 }
@@ -242,7 +242,10 @@ install_files() {
         ;;
     esac
   done <<< "$assets"
-  note=$(shadow_note "$name")
+  local bin="$HOME/.local/bin"
+  # pipx puts programs there too unless PIPX_BIN_DIR says otherwise
+  if [ "$(tool_kind "$name")" = wheel ]; then bin=${PIPX_BIN_DIR:-$bin}; fi
+  note=$(shadow_note "$name" "$bin")
   if [ "$name" = undervoice ] && ! have_portaudio; then
     note="${note:+$note; }needs PortAudio: sudo apt install libportaudio2"
   fi

@@ -1,0 +1,169 @@
+name: CI
+
+# The unit tests cover the logic. The install jobs run the scripts for real
+# against the tools' current releases, because that is the only thing that
+# proves a release of one of the eight tools has not broken the install.
+# The weekly run catches that without a push to this repo.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 9 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # the version the tests were written against; the runner images ship others
+  PESTER_VERSION: "5.9.1"
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        run: shellcheck install.sh
+
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
+            Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          }
+          Invoke-ScriptAnalyzer -Path install.ps1 -Severity Warning, Error -EnableExit
+
+  unit-windows:
+    name: Unit tests (${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # powershell is Windows PowerShell 5.1, which is what most PCs run
+        # `irm | iex` in; pwsh is PowerShell 7
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pester
+        run: |
+          Install-Module Pester -RequiredVersion $env:PESTER_VERSION -Scope CurrentUser -Force -SkipPublisherCheck
+          Import-Module Pester -RequiredVersion $env:PESTER_VERSION
+          Invoke-Pester tests/install.Tests.ps1 -CI
+
+  unit-linux:
+    name: Unit tests (bash)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: bats
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bats
+          bats tests/install.bats
+
+      # here rather than on Windows: this test runs install.sh, and on a
+      # Windows runner `bash` can resolve to the WSL launcher
+      - name: Tool tables agree
+        shell: pwsh
+        run: |
+          Install-Module Pester -RequiredVersion $env:PESTER_VERSION -Scope CurrentUser -Force -SkipPublisherCheck
+          Import-Module Pester -RequiredVersion $env:PESTER_VERSION
+          Invoke-Pester tests/tool-table.Tests.ps1 -CI
+
+  install-windows:
+    name: Real install, Windows (${{ matrix.shell }})
+    needs: [lint, unit-windows, unit-linux]
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # ofm, netcast, hamzip and undervoice are installed by their own
+      # install.ps1, and each of those makes one unauthenticated GitHub API
+      # call. Runners share addresses, so now and then the 60 an hour are
+      # already spent. Windows PowerShell reports that as a bare (403).
+      - name: Install everything
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'install.log'
+          $ok = $true
+          try { ./install.ps1 -Yes *>&1 | Tee-Object -FilePath $log } catch { $ok = $false; Write-Host $_ }
+          if ($ok) { return }
+          if (-not (Select-String -Path $log -Pattern 'rate limit|\(403\)' -Quiet)) {
+            throw 'install.ps1 reported failed tools.'
+          }
+          Write-Host 'GitHub API rate limit on a shared runner address. Waiting five minutes, then one more try.'
+          Start-Sleep -Seconds 300
+          ./install.ps1 -Yes
+
+      - name: Check what was installed
+        run: |
+          # a step does not see PATH changes an earlier step made for the user
+          $env:Path += ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+
+          $entries = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+              ForEach-Object { $_.DisplayName }
+          foreach ($tool in 'ofm', 'netcast', 'hamzip', 'undervoice') {
+              if (-not ($entries -match $tool)) {
+                  throw "$tool has no uninstall entry, so its installer did not finish."
+              }
+              Write-Host "$tool is installed"
+          }
+          foreach ($tool in 'b2trace', 'gossipmesh', 'wsprpool', 'sitemon') {
+              & $tool --help | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "$tool --help exited with code $LASTEXITCODE." }
+              Write-Host "$tool answers"
+          }
+
+  install-linux:
+    name: Real install, ${{ matrix.os }}
+    needs: [lint, unit-windows, unit-linux]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+
+      # undervoice's live extra loads PortAudio. install.sh only tells the
+      # user to install it; here it has to be present for `undervoice --help`.
+      - name: PortAudio
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libportaudio2
+
+      - name: Install everything
+        run: |
+          bash install.sh --yes
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check what was installed
+        run: |
+          tools="netcast hamzip b2trace undervoice gossipmesh wsprpool sitemon"
+          # ofm has no Linux ARM build; install.sh skips it there
+          if [ "$(uname -m)" = x86_64 ]; then tools="ofm $tools"; fi
+          for tool in $tools; do
+            "$tool" --help > /dev/null
+            echo "$tool answers"
+          done
+          # the window needs a display, so only check that it is there
+          test -x "$HOME/.local/bin/hamzip-gui"

@@ -305,6 +305,21 @@ fake_binary() {
   [[ "$output" == gossipmesh$'\t'failed* ]]
 }
 
+@test "install_tool: a pipx tool in pipx's own bin folder is not called another copy" {
+  use_temp_home
+  serve_fake_release v0.3.0
+  printf wheel > "$FAKE_RELEASE/gossipmesh-0.3.0-py3-none-any.whl"
+  have_pipx() { return 0; }
+  pipx() { :; }
+  mkdir -p "$BATS_TEST_TMPDIR/pipxbin"
+  printf '#!/bin/sh\n' > "$BATS_TEST_TMPDIR/pipxbin/gossipmesh"
+  chmod 755 "$BATS_TEST_TMPDIR/pipxbin/gossipmesh"
+  PIPX_BIN_DIR="$BATS_TEST_TMPDIR/pipxbin" PATH="$BATS_TEST_TMPDIR/pipxbin:$PATH" \
+    run --separate-stderr install_tool gossipmesh x86_64 0 "$BATS_TEST_TMPDIR"
+  [[ "$output" == gossipmesh$'\t'installed* ]]
+  [[ "$output" != *"another copy"* ]]
+}
+
 @test "main --list prints the eight tools, name first, without any lookup" {
   latest_tag() { echo "should not be called" >&2; return 1; }
   run main --list
