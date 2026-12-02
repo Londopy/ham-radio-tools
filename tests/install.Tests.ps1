@@ -366,3 +366,40 @@ Describe 'a temp folder with [ ] in its name' {
         { Assert-Checksum -Path $f -Name a.txt -Sums @{ 'a.txt' = $good } } | Should -Not -Throw
     }
 }
+
+# pipx prints its progress on stderr. Windows PowerShell 5.1 turns a native
+# command's stderr into errors once the streams are captured, which is how
+# CI, the ISE and remoting run things.
+Describe 'pipx that writes to stderr, with the streams captured' {
+    BeforeAll {
+        function New-FakePipx {
+            param([string]$Body)
+            $bin = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory $bin | Out-Null
+            Set-Content -Path (Join-Path $bin 'pipx.cmd') -Value "@echo off`r`necho creating virtual environment... 1>&2`r`n$Body"
+            $bin
+        }
+        $realPath = $env:Path
+    }
+    AfterEach {
+        $env:Path = $realPath
+    }
+    It 'returns exit code 0, not an error' {
+        $env:Path = (New-FakePipx -Body 'exit /b 0') + ';' + $realPath
+        $ErrorActionPreference = 'Stop'
+        $out = & { Invoke-Pipx -Arguments 'install', 'x.whl' } 2>&1
+        @($out)[-1] | Should -Be 0
+    }
+    It 'still returns a failing exit code' {
+        $env:Path = (New-FakePipx -Body 'exit /b 3') + ';' + $realPath
+        $ErrorActionPreference = 'Stop'
+        $out = & { Invoke-Pipx -Arguments 'install', 'x.whl' } 2>&1
+        @($out)[-1] | Should -Be 3
+    }
+    It 'reads the bin folder from pipx environment' {
+        $env:Path = (New-FakePipx -Body 'echo C:\pipx\bin') + ';' + $realPath
+        $ErrorActionPreference = 'Stop'
+        $out = & { Get-PipxBinDir } 2>&1
+        @($out)[-1] | Should -Be 'C:\pipx\bin'
+    }
+}

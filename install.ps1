@@ -205,10 +205,19 @@ function Add-UserPath {
     [Environment]::SetEnvironmentVariable('Path', (($parts + $Folder) -join ';'), 'User')
 }
 
+# pipx prints its progress on stderr. Under 'Stop', Windows PowerShell 5.1
+# turns that into a terminating error once the streams are captured (CI, the
+# ISE, remoting), so these two read the exit code and stdout and nothing else.
 function Invoke-Pipx {
     param([string[]]$Arguments)
-    & pipx @Arguments | Out-Host
+    $ErrorActionPreference = 'Continue'
+    & pipx @Arguments 2>&1 | ForEach-Object { "$_" } | Out-Host
     return $LASTEXITCODE
+}
+
+function Get-PipxBinDir {
+    $ErrorActionPreference = 'Continue'
+    & pipx environment --value PIPX_BIN_DIR 2>$null | Select-Object -First 1
 }
 
 # '' when this copy is the one PATH finds (or PATH finds none yet)
@@ -247,7 +256,7 @@ function Install-Wheel {
     $code = Invoke-Pipx -Arguments @('install', '--force', $Path)
     if ($code -ne 0) { throw "pipx install exited with code $code." }
     if (-not (Get-CommandPath -Name $Tool.Command)) { return '' }
-    $binDir = & pipx environment --value PIPX_BIN_DIR | Select-Object -First 1
+    $binDir = Get-PipxBinDir
     if (-not $binDir) { return '' }
     return Get-ShadowNote -Command $Tool.Command -Installed (Join-Path $binDir "$($Tool.Command).exe")
 }
