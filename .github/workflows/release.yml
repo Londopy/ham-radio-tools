@@ -1,0 +1,59 @@
+name: Release
+
+# Pushing a tag vX.Y.Z publishes that version of the install scripts. The tag,
+# both scripts and the changelog have to agree first: the one-liners in the
+# README always fetch the latest release, so a wrong one reaches everybody.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Publish the install scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # all tags, to find the previous one for the compare link
+          fetch-depth: 0
+
+      - name: Tag matches both scripts
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          ps=$(sed -n "s/^\$ScriptVersion = '\(.*\)'/\1/p" install.ps1)
+          sh=$(sed -n 's/^VERSION="\(.*\)"/\1/p' install.sh)
+          if [ "$ps" != "$version" ] || [ "$sh" != "$version" ]; then
+            echo "::error::The tag says $version, install.ps1 says $ps and install.sh says $sh."
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate the changelog
+        run: |
+          pip install patchnotes==2.6.0
+          patchnotes CHANGELOG.md validate --strict
+
+      # install.cmd is checked out with CRLF (.gitattributes), which is what
+      # cmd.exe needs and what the checksum has to cover
+      - name: Build the release page
+        run: |
+          mkdir dist
+          cp install.ps1 install.cmd install.sh dist/
+          prev=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2> /dev/null || true)
+          python scripts/release_notes.py "$GITHUB_REF_NAME" dist ${prev:+--prev "$prev"} --out body.md
+
+      # a tag with a "-" in it (v0.2.0-rc1) is a pre-release, which
+      # releases/latest/download skips
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$(cat title.txt)" --notes-file body.md "${flags[@]}"

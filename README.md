@@ -1,5 +1,8 @@
 # ham-radio-tools
 
+[![CI](https://github.com/Londopy/ham-radio-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/Londopy/ham-radio-tools/actions/workflows/ci.yml)
+[![changelog](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Londopy/ham-radio-tools/gh-pages/changelog-badge.json)](CHANGELOG.md)
+
 **[Londopy](https://github.com/Londopy)'s amateur radio projects in one place: modems, Winlink tools, packet experiments and site monitoring.**
 
 Eight projects for slow data links and the stations that run them. Each one lives in its
@@ -9,6 +12,77 @@ mesh projects are a family of their own, listed in
 
 > Several of these have only been tested in simulators and on the bench, not on the air.
 > The table says which. Run the same version at both ends of a link.
+
+## Install
+
+One command installs every tool here that has a build for your machine. It takes the latest
+release of each, checks every file it downloads from that release against the release's
+`SHA256SUMS.txt` before using it, and installs for your user only: no admin prompt and no
+`sudo`.
+
+Windows, in PowerShell 5.1 or 7:
+
+```powershell
+irm https://github.com/Londopy/ham-radio-tools/releases/latest/download/install.ps1 | iex
+```
+
+Linux and Raspberry Pi:
+
+```bash
+curl -fsSL https://github.com/Londopy/ham-radio-tools/releases/latest/download/install.sh | bash
+```
+
+It lists what it is about to install and asks once before it does. Run the same command
+again to update everything. If you would rather double-click, download `install.cmd` from
+the [latest release](https://github.com/Londopy/ham-radio-tools/releases/latest).
+
+To pick tools, pass options:
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/Londopy/ham-radio-tools/releases/latest/download/install.ps1))) -Only ofm,hamzip
+```
+
+```bash
+curl -fsSL https://github.com/Londopy/ham-radio-tools/releases/latest/download/install.sh | bash -s -- --only ofm,hamzip
+```
+
+| Windows | Linux | What it does |
+| --- | --- | --- |
+| `-Only a,b` | `--only a,b` | Install only these tools |
+| `-Skip a,b` | `--skip a,b` | Leave these out |
+| `-List` | `--list` | Print the tools the script knows and stop |
+| `-DryRun` | `--dry-run` | Show what would be downloaded and stop |
+| `-Yes` | `--yes` | Don't ask before installing |
+
+What each machine gets:
+
+| Tool | Windows | Linux x64 | Linux ARM64 | Linux armv7 |
+| --- | --- | --- | --- | --- |
+| ofm | yes | yes | no build | no build |
+| netcast | yes | yes | yes | no build |
+| hamzip | yes | yes, with its window | yes, with its window | command line |
+| undervoice | the window | command line | command line | command line |
+| b2trace | yes | yes | yes | yes |
+| gossipmesh, wsprpool, sitemon | with pipx | with pipx | with pipx | with pipx |
+
+- **Python tools need pipx.** That is gossipmesh, wsprpool and sitemon everywhere, and
+  undervoice on Linux. Without pipx they are skipped and the script prints the command
+  that gets it. The script never installs Python or pipx itself.
+- **Where things go.** On Windows, ofm, netcast, hamzip and undervoice install through
+  their own per-user installers, and b2trace goes to `%LOCALAPPDATA%\Programs\b2trace`.
+  On Linux, binaries go to `~/.local/bin`.
+- **What it leaves alone.** It does not install Pat, Direwolf, VARA or rigctld, and it
+  does not set up sound cards, PTT or sitemon's services. A tool that Scoop already
+  manages is left for `scoop update`.
+- **What is checked.** Every file the script takes from a tool's release has to match that
+  release's `SHA256SUMS.txt`, or the tool is not installed. On Windows, ofm, netcast,
+  hamzip and undervoice are then installed by their own verified `install.ps1`, which
+  checks the installer it downloads the same way. The Python tools' dependencies come from
+  PyPI through pipx and are not covered by those checksums.
+- **The Windows downloads are not code-signed**, so SmartScreen may warn on first run.
+- **Where it is tested.** CI runs the real install on Windows x64, Linux x64 and Linux
+  ARM64 on every change and once a week. armv7 and Windows on ARM are supported but not
+  run there.
 
 ## Projects
 
